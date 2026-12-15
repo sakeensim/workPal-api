@@ -1,3 +1,4 @@
+require('dotenv').config()
 const express = require('express')
 const cors = require('cors')
 const morgan = require('morgan')
@@ -5,6 +6,12 @@ const morgan = require('morgan')
 require('./utils/resetDayOffCron')
 require('./utils/history-snapshot-cron')
 const app = express()
+const prisma = require('./configs/prisma')
+
+// Start opening the shared pool while Express loads the routers.
+prisma.$connect().catch(error => {
+  console.error('Database startup connection failed:', error.code || error.name)
+})
 
 app.set("trust proxy", true)
 
@@ -16,7 +23,7 @@ const userRouter = require('./routes/user-route')
 const adminRouter = require('./routes/admin-route')
 
 // Middleware
-app.use(cors())
+app.use(cors({ maxAge: 600 }))
 app.use(morgan('dev'))
 app.use(express.json({ limit: '10mb' }))
 

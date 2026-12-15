@@ -1,16 +1,8 @@
 const cloudinary = require("../configs/cloudinary")
 const prisma = require("../configs/prisma")
 
-const BANGKOK_TIMEZONE = 'Asia/Bangkok'
-
-const getBangkokDateString = (date = new Date()) => {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: BANGKOK_TIMEZONE,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(date)
-}
+const { getBangkokDateString, getBangkokMonthRange: monthOf } = require('../utils/bangkok')
+const { getUsedAdvance, withEmployeeLock } = require('../services/employee-request')
 
 const getBangkokDayStart = (date = new Date()) => {
   const bangkokDate = getBangkokDateString(date)
@@ -649,6 +641,52 @@ exports.myProfile = async (req, res, next) => {
   }
 }
 
+// Request form needs only the latest three items and this month's balances.
+exports.getRequestSummary = async (req, res, next) => {
+  try {
+    const employeesId = Number(req.user.id)
+    const now = new Date()
+    const { start, end } = monthOf(now)
+    const recent = {
+      where: { employeesId },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: 3,
+    }
+    const [employee, advanceSalary, dayOff, used, pendingCurrentMonth] = await Promise.all([
+      prisma.employees.findFirst({
+        where: { id: employeesId, ...getActiveEmployeeWhere() },
+        select: {
+          id: true, branchId: true, positionId: true, remainingDayOffs: true, baseSalary: true,
+          branch: { select: { id: true, name: true, isActive: true, isDeleted: true } },
+          position: { select: {
+            id: true, name: true, branchId: true, maxDayOffPerMonth: true,
+            isActive: true, isDeleted: true,
+          } },
+        },
+      }),
+      prisma.advanceSalary.findMany(recent),
+      prisma.dayOff.findMany(recent),
+      getUsedAdvance(prisma, employeesId, now),
+      prisma.dayOff.count({
+        where: { employeesId, status: 'PENDING', date: { gte: start, lte: end } },
+      }),
+    ])
+    if (!employee) return res.status(404).json({ message: 'Employee not found' })
+
+    const profile = sanitizeEmployee(employee)
+    res.json({
+      profile,
+      advanceSalary,
+      dayOff,
+      pendingCurrentMonth,
+      availableDayOffs: Math.max(0, employee.remainingDayOffs - pendingCurrentMonth),
+      availableAdvance: Math.max(0, (Number(employee.baseSalary || 0) * 100 - Math.round(used * 100)) / 100),
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
 exports.getUserApprovedRequests = async (req, res, next) => {
   try {
     const userId = req.user.id
@@ -857,47 +895,45 @@ exports.updateUserBranch = async (req, res, next) => {
       })
     }
 
-    const oldEmployee = await prisma.employees.findFirst({
-      where: {
-        id: employeeId,
-        ...getActiveEmployeeWhere(),
-      },
-      include: {
-        branch: true,
-        position: {
-          include: {
-            branch: true,
+    const now = new Date()
+    const result = await withEmployeeLock(employeeId, async (tx) => {
+      const oldEmployee = await tx.employees.findFirst({
+        where: {
+          id: employeeId,
+          ...getActiveEmployeeWhere(),
+        },
+        include: {
+          branch: true,
+          position: {
+            include: {
+              branch: true,
+            },
           },
         },
-      },
-    })
-
-    if (!oldEmployee) {
-      return res.status(404).json({
-        message: 'Employee not found',
-      })
-    }
-
-    let newBranch = null
-
-    if (newBranchId) {
-      newBranch = await prisma.branch.findFirst({
-        where: {
-          id: newBranchId,
-          ...getActiveBranchWhere(),
-        },
       })
 
-      if (!newBranch) {
-        return res.status(404).json({
-          message: 'Branch not found or inactive',
-        })
+      if (!oldEmployee) {
+        return { status: 404, message: 'Employee not found' }
       }
-    }
 
-    const now = new Date()
+      let newBranch = null
 
-    const updatedEmployee = await prisma.$transaction(async (tx) => {
+      if (newBranchId) {
+        newBranch = await tx.branch.findFirst({
+          where: {
+            id: newBranchId,
+            ...getActiveBranchWhere(),
+          },
+        })
+
+        if (!newBranch) {
+          return { status: 404, message: 'Branch not found or inactive' }
+        }
+      }
+
+      // Saving an unchanged assignment must not clear today's shifts or flag a transfer.
+      if (oldEmployee.branchId === newBranchId) return { employee: oldEmployee }
+
       await tx.employeeShift.deleteMany({
         where: {
           employeesId: employeeId,
@@ -912,9 +948,9 @@ exports.updateUserBranch = async (req, res, next) => {
           id: employeeId,
         },
         data: {
+          // The employee owns the balance and its last credited month.
           branchId: newBranchId,
           positionId: null,
-          remainingDayOffs: 0,
         },
         include: {
           branch: true,
@@ -937,23 +973,27 @@ exports.updateUserBranch = async (req, res, next) => {
           branchName: oldEmployee.branch?.name || null,
           positionId: oldEmployee.positionId,
           positionName: oldEmployee.position?.name || null,
+          remainingDayOffs: oldEmployee.remainingDayOffs,
         },
         newValue: {
           branchId: newBranchId,
           branchName: newBranch?.name || null,
           positionId: null,
-          remainingDayOffs: 0,
+          remainingDayOffs: updated.remainingDayOffs,
+          remainingDayOffsNotChanged: true,
           futureAssignedShiftsDeleted: true,
         },
         note: `Change branch for ${getEmployeeFullName(oldEmployee)}`,
       })
 
-      return updated
+      return { employee: updated }
     })
+
+    if (result.status) return res.status(result.status).json({ message: result.message })
 
     res.json({
       message: 'Update branch success',
-      result: sanitizeEmployee(updatedEmployee),
+      result: sanitizeEmployee(result.employee),
     })
   } catch (error) {
     next(error)
@@ -1074,6 +1114,8 @@ exports.createUser = async (req, res, next) => {
     }
 
     const result = await prisma.$transaction(async (tx) => {
+      const createdAt = new Date()
+      const [year, month] = getBangkokDateString(createdAt).split('-').map(Number)
       const user = await tx.employees.create({
         data: {
           email,
@@ -1085,6 +1127,9 @@ exports.createUser = async (req, res, next) => {
           baseSalary: baseSalary ? Number(baseSalary) : 0,
           branchId: finalBranchId,
           positionId: finalPositionId,
+          createdAt,
+          lastDayOffResetYear: position ? year : null,
+          lastDayOffResetMonth: position ? month : null,
           remainingDayOffs: position
             ? Number(position.maxDayOffPerMonth || 0)
             : 0,
@@ -1159,63 +1204,57 @@ exports.updateUserPosition = async (req, res, next) => {
       })
     }
 
-    const employee = await prisma.employees.findFirst({
-      where: {
-        id: employeeId,
-        ...getActiveEmployeeWhere(),
-      },
-      include: {
-        branch: true,
-        position: {
-          include: {
-            branch: true,
-          },
+    const now = new Date()
+    const result = await withEmployeeLock(employeeId, async (tx) => {
+      const employee = await tx.employees.findFirst({
+        where: {
+          id: employeeId,
+          ...getActiveEmployeeWhere(),
         },
-      },
-    })
-
-    if (!employee) {
-      return res.status(404).json({
-        message: 'Employee not found',
-      })
-    }
-
-    if (newPositionId && !isActiveBranch(employee.branch)) {
-      return res.status(400).json({
-        message: 'ต้องกำหนดสาขาที่ active ให้พนักงานก่อนเลือกตำแหน่ง',
-      })
-    }
-
-    const position = newPositionId
-      ? await prisma.position.findFirst({
-          where: {
-            id: newPositionId,
-            ...getActivePositionWhere(),
-            branch: {
-              is: getActiveBranchWhere(),
+        include: {
+          branch: true,
+          position: {
+            include: {
+              branch: true,
             },
           },
-          include: {
-            branch: true,
-          },
-        })
-      : null
-
-    if (newPositionId && !position) {
-      return res.status(404).json({
-        message: 'Position not found or inactive',
+        },
       })
-    }
 
-    if (position && Number(position.branchId) !== Number(employee.branchId)) {
-      return res.status(400).json({
-        message: 'Position does not belong to employee branch',
-      })
-    }
+      if (!employee) {
+        return { status: 404, message: 'Employee not found' }
+      }
 
-    const now = new Date()
+      if (newPositionId && !isActiveBranch(employee.branch)) {
+        return { status: 400, message: 'ต้องกำหนดสาขาที่ active ให้พนักงานก่อนเลือกตำแหน่ง' }
+      }
 
-    const updatedEmployee = await prisma.$transaction(async (tx) => {
+      const position = newPositionId
+        ? await tx.position.findFirst({
+            where: {
+              id: newPositionId,
+              ...getActivePositionWhere(),
+              branch: {
+                is: getActiveBranchWhere(),
+              },
+            },
+            include: {
+              branch: true,
+            },
+          })
+        : null
+
+      if (newPositionId && !position) {
+        return { status: 404, message: 'Position not found or inactive' }
+      }
+
+      if (position && Number(position.branchId) !== Number(employee.branchId)) {
+        return { status: 400, message: 'Position does not belong to employee branch' }
+      }
+
+      // Saving an unchanged assignment must not clear today's shifts or flag a transfer.
+      if (employee.positionId === newPositionId) return { employee }
+
       await tx.employeeShift.deleteMany({
         where: {
           employeesId: employeeId,
@@ -1263,17 +1302,20 @@ exports.updateUserPosition = async (req, res, next) => {
           positionBranchId: updated.position?.branchId || null,
           maxDayOffPerMonth: updated.position?.maxDayOffPerMonth || null,
           remainingDayOffs: updated.remainingDayOffs,
+          remainingDayOffsNotChanged: true,
           futureAssignedShiftsDeleted: true,
         },
         note: `Change position for ${getEmployeeFullName(employee)}`,
       })
 
-      return updated
+      return { employee: updated }
     })
+
+    if (result.status) return res.status(result.status).json({ message: result.message })
 
     res.json({
       message: 'Update user position success',
-      data: sanitizeEmployee(updatedEmployee),
+      data: sanitizeEmployee(result.employee),
     })
   } catch (error) {
     next(error)
@@ -1286,8 +1328,10 @@ exports.getUserHistory = async (req, res, next) => {
     const { month, year } = req.query
 
     const now = new Date()
-    const monthNum = parseInt(month, 10) || now.getMonth() + 1
-    const yearNum = parseInt(year, 10) || now.getFullYear()
+    const [currentYear, currentMonth] = getBangkokDateString(now).split('-').map(Number)
+    const monthNum = parseInt(month, 10) || currentMonth
+    const yearNum = parseInt(year, 10) || currentYear
+    const dashboard = req.query.view === 'dashboard'
 
     const { start: startDate, end: endDate } = getBangkokMonthRange(
       yearNum,
@@ -1400,6 +1444,8 @@ exports.getUserHistory = async (req, res, next) => {
       dayOffRequestsByCreatedAt,
       advanceSalary,
       holidays,
+      previousAdvances,
+      previousDaysOff,
     ] = await Promise.all([
       prisma.timeTracking.findMany({
         where: {
@@ -1548,6 +1594,15 @@ exports.getUserHistory = async (req, res, next) => {
             },
           })
         : Promise.resolve([]),
+      // Keep the recent-activity preview populated at the start of a month.
+      dashboard ? prisma.advanceSalary.findMany({
+        where: { employeesId: userId, status: 'APPROVED', requestDate: { lt: startDate } },
+        orderBy: { createdAt: 'desc' }, take: 3,
+      }) : [],
+      dashboard ? prisma.dayOff.findMany({
+        where: { employeesId: userId, status: 'APPROVED', date: { lt: startDate } },
+        orderBy: { date: 'desc' }, take: 3,
+      }) : [],
     ])
 
     const attendanceLogs = []
@@ -1709,9 +1764,7 @@ exports.getUserHistory = async (req, res, next) => {
     // date เป็น YYYY-MM-DD ใช้ string compare ได้ เร็วกว่า new Date ทุกแถว
     attendanceLogs.sort((a, b) => b.date.localeCompare(a.date))
 
-    const liveRemainingDayOffs = safeEmployee.position
-      ? Number(safeEmployee.remainingDayOffs || 0)
-      : 0
+    const liveRemainingDayOffs = Number(safeEmployee.remainingDayOffs ?? 0)
 
     const liveFinalSalary =
       Number(employee.baseSalary || 0) - Number(counters.approvedAdvance || 0)
@@ -1773,7 +1826,7 @@ exports.getUserHistory = async (req, res, next) => {
         activeOvertime,
 
         timetracking,
-        overtimeTrackings: overtimeLogs,
+        ...(dashboard ? { previousAdvances, previousDaysOff } : { overtimeTrackings: overtimeLogs }),
 
         dayOff,
         dayOffRequests: dayOffRequestsByCreatedAt,

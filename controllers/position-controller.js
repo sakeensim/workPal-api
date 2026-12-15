@@ -493,6 +493,7 @@ exports.deletePosition = async (req, res, next) => {
         },
       })
 
+      // Leave the employee balance and monthly credit marker intact.
       await tx.employees.updateMany({
         where: {
           positionId,
@@ -501,7 +502,6 @@ exports.deletePosition = async (req, res, next) => {
         },
         data: {
           positionId: null,
-          remainingDayOffs: 0,
         },
       })
 
@@ -562,6 +562,7 @@ exports.deletePosition = async (req, res, next) => {
           deletedAt: deletedPosition.deletedAt,
           deletedById: req.user.id,
           affectedEmployeeCount: affectedEmployees.length,
+          remainingDayOffsNotChanged: true,
           deletedShiftCount: position.shifts.length,
         },
         note: `Soft delete position ${position.name}`,

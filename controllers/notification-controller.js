@@ -43,6 +43,13 @@ exports.getMyNotifications = async (req, res, next) => {
       where.isRead = false
     }
 
+    if (req.query.countOnly === 'true') {
+      const unreadCount = await prisma.notificationRecipient.count({
+        where: { ...where, isRead: false },
+      })
+      return res.json({ unreadCount })
+    }
+
     const [notifications, unreadCount] = await Promise.all([
       prisma.notificationRecipient.findMany({
         where,
@@ -238,6 +245,29 @@ exports.markAllNotificationsAsRead = async (req, res, next) => {
     })
   } catch (error) {
     console.error('Error markAllNotificationsAsRead:', error)
+    next(error)
+  }
+}
+
+exports.markNotificationsAsRead = async (req, res, next) => {
+  try {
+    const { ids } = req.body
+    if (!Array.isArray(ids) || !ids.length || ids.length > 100 ||
+        ids.some(id => !Number.isSafeInteger(id) || id <= 0)) {
+      return res.status(400).json({ message: 'Invalid notification IDs' })
+    }
+
+    const result = await prisma.notificationRecipient.updateMany({
+      where: {
+        employeesId: Number(req.user.id),
+        employees: { is: getActiveEmployeeWhere() },
+        id: { in: ids },
+        isRead: false,
+      },
+      data: { isRead: true, readAt: new Date() },
+    })
+    return res.json({ updatedCount: result.count })
+  } catch (error) {
     next(error)
   }
 }

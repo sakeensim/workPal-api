@@ -220,9 +220,7 @@ const createMonthlyHistorySnapshot = async ({ year, month }) => {
       const baseSalary = Number(employee.baseSalary || 0)
       const salaryLeft = Math.max(baseSalary - advanceTaken, 0)
 
-      const remainingDayOffs = employee.positionId
-        ? Number(employee.remainingDayOffs || 0)
-        : 0
+      const remainingDayOffs = Number(employee.remainingDayOffs ?? 0)
 
       const snapshot = await tx.monthlyHistorySnapshot.upsert({
         where: {

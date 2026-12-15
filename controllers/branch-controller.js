@@ -277,6 +277,7 @@ exports.deleteBranch = async (req, res, next) => {
         position.shifts.map((shift) => shift.id)
       )
 
+      // Leave the employee balance and monthly credit marker intact.
       await tx.employees.updateMany({
         where: {
           branchId,
@@ -285,7 +286,6 @@ exports.deleteBranch = async (req, res, next) => {
         data: {
           branchId: null,
           positionId: null,
-          remainingDayOffs: 0,
         },
       })
 
@@ -364,6 +364,7 @@ exports.deleteBranch = async (req, res, next) => {
           deletedById: req.user.id,
           affectedEmployeeCount: branch.employees.length,
           deletedPositionCount: positionIds.length,
+          remainingDayOffsNotChanged: true,
           deletedShiftCount: shiftIds.length,
         },
         note: `Soft delete branch ${branch.name}`,

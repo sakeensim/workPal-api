@@ -14,6 +14,10 @@ const calendarController = require('../controllers/calendar-controller')
 const shiftController = require('../controllers/shift-controller')
 const overtimeController = require('../controllers/overtime-controller')
 const auditController = require('../controllers/audit-controller')
+const monthly = require('../controllers/monthly-day-off-controller')
+router.get('/admin/monthly-day-off', authenticate, ownerAuth, monthly.preview)
+router.post('/admin/monthly-day-off/:id', authenticate, ownerAuth, monthly.repair)
+
 // Owner only: User Management
 router.get('/user/list', authenticate, ownerAuth, userController.listUsers)
 router.post('/user/update-role', authenticate, ownerAuth, userController.updateRole)

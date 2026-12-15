@@ -1,3 +1,4 @@
+const { withEmployeeLock } = require("../services/employee-request");
 const prisma = require("../configs/prisma");
 const { createNotification } = require("../services/notification-service");
 
@@ -94,7 +95,10 @@ const controller = (name, handler) => async (req, res, next) => {
   try {
     await handler(req, res, next);
   } catch (error) {
-    console.error(`Error in ${name}:`, error);
+    if (error.code === "P2025" && !res.headersSent) {
+      return res.status(409).json({ message: "สถานะคำขอเปลี่ยนแล้ว กรุณาโหลดข้อมูลใหม่" });
+    }
+    if (!error.statusCode || error.statusCode >= 500) console.error(`Error in ${name}:`, error);
 
     if (error.statusCode && !res.headersSent) {
       const payload = { message: error.message };
@@ -440,6 +444,7 @@ const sendDayOffReviewNotification = ({
 }) => {
   const isApproved = status === REQUEST_STATUS.APPROVED;
   const isCanceled = status === REQUEST_STATUS.CANCELED;
+  const dateLabel = getBangkokDateString(dayOffRequest.date).split("-").reverse().join("/");
 
   return safeCreateNotification({
     type: isApproved ? "REQUEST_APPROVED" : "REQUEST_REJECTED",
@@ -449,10 +454,10 @@ const sendDayOffReviewNotification = ({
       ? "คำขอลาถูกยกเลิก"
       : "คำขอลาถูกปฏิเสธ",
     message: isApproved
-      ? "คำขอลาของคุณได้รับอนุมัติแล้ว"
+      ? `อนุมัติวันลาวันที่ ${dateLabel} แล้ว`
       : isCanceled
-      ? "วันที่ขอลาเป็นวันหยุดของสาขา ระบบจึงยกเลิกคำขอ"
-      : "คำขอลาของคุณถูกปฏิเสธ",
+      ? `วันที่ ${dateLabel} เป็นวันหยุดของสาขา ระบบจึงยกเลิกคำขอ`
+      : `ปฏิเสธคำขอลาวันที่ ${dateLabel}`,
     link: "/user/history",
     entity: REQUEST_ENTITY.DAY_OFF,
     entityId: dayOffRequest.id,
@@ -462,11 +467,24 @@ const sendDayOffReviewNotification = ({
   });
 };
 
-const getAdvanceSalaryApprovalInfo = async (salaryRequest, employee) => {
+// Use the affected row count as the single winner of a concurrent review.
+// Only the winning transaction may write an audit log or send a notification.
+const transitionPending = async (model, id, status) => {
+  const result = await model.updateMany({
+    where: { id, status: REQUEST_STATUS.PENDING },
+    data: { status },
+  });
+  if (result.count !== 1) {
+    throw makeHttpError(409, "สถานะคำขอเปลี่ยนแล้ว กรุณาโหลดข้อมูลใหม่");
+  }
+  return model.findUniqueOrThrow({ where: { id }, include: { employees: true } });
+};
+
+const getAdvanceSalaryApprovalInfo = async (tx, salaryRequest, employee) => {
   const { year, month } = getBangkokYearMonth(salaryRequest.requestDate);
   const { start: monthStart, end: monthEnd } = getBangkokMonthRange(year, month);
 
-  const approvedThisMonth = await prisma.advanceSalary.aggregate({
+  const approvedThisMonth = await tx.advanceSalary.aggregate({
     where: {
       employeesId: employee.id,
       status: REQUEST_STATUS.APPROVED,
@@ -483,7 +501,7 @@ const getAdvanceSalaryApprovalInfo = async (salaryRequest, employee) => {
   const baseSalary = Number(employee.baseSalary || 0);
   const usedAdvance = Number(approvedThisMonth._sum.amount || 0);
   const requestAmount = Number(salaryRequest.amount || 0);
-  const remainingAdvanceSalary = baseSalary - usedAdvance;
+  const remainingAdvanceSalary = (baseSalary * 100 - Math.round(usedAdvance * 100)) / 100;
 
   if (baseSalary <= 0) {
     throw makeHttpError(400, "ยังไม่ได้กำหนดเงินเดือนพื้นฐาน");
@@ -508,18 +526,12 @@ const updateAdvanceSalaryStatus = async ({
   employee,
   status,
 }) => {
-  return prisma.$transaction(async (tx) => {
-    const updated = await tx.advanceSalary.update({
-      where: {
-        id: salaryRequest.id,
-      },
-      data: {
-        status,
-      },
-      include: {
-        employees: true,
-      },
-    });
+  return withEmployeeLock(employee.id, async (tx) => {
+    const fresh = await tx.employees.findUniqueOrThrow({ where: { id: employee.id } });
+    const approvalInfo = status === REQUEST_STATUS.APPROVED
+      ? await getAdvanceSalaryApprovalInfo(tx, salaryRequest, fresh)
+      : null;
+    const updated = await transitionPending(tx.advanceSalary, salaryRequest.id, status);
 
     await createAudit(
       tx,
@@ -527,7 +539,7 @@ const updateAdvanceSalaryStatus = async ({
       buildAdvanceAuditData({ status, salaryRequest, employee })
     );
 
-    return updated;
+    return { updatedRequest: updated, approvalInfo };
   });
 };
 
@@ -551,17 +563,7 @@ const isDayOffOnStoreHoliday = async ({ date, branchId }) => {
 
 const cancelDayOffBecauseHoliday = async ({ req, dayOffRequest, employee }) => {
   const canceledRequest = await prisma.$transaction(async (tx) => {
-    const canceled = await tx.dayOff.update({
-      where: {
-        id: dayOffRequest.id,
-      },
-      data: {
-        status: REQUEST_STATUS.CANCELED,
-      },
-      include: {
-        employees: true,
-      },
-    });
+    const canceled = await transitionPending(tx.dayOff, dayOffRequest.id, REQUEST_STATUS.CANCELED);
 
     await createAudit(
       tx,
@@ -683,24 +685,19 @@ const getDayOffApprovalInfo = async ({ tx, dayOffRequest, employee }) => {
 };
 
 const approveDayOff = async ({ req, dayOffRequest, employee }) => {
-  return prisma.$transaction(async (tx) => {
+  return withEmployeeLock(employee.id, async (tx) => {
+    const fresh = await tx.employees.findUniqueOrThrow({
+      where: { id: employee.id },
+      include: { branch: true, position: true },
+    });
+    assertReviewableEmployee(fresh, { requirePosition: true });
     const approvalInfo = await getDayOffApprovalInfo({
       tx,
       dayOffRequest,
-      employee,
+      employee: fresh,
     });
 
-    const approved = await tx.dayOff.update({
-      where: {
-        id: dayOffRequest.id,
-      },
-      data: {
-        status: REQUEST_STATUS.APPROVED,
-      },
-      include: {
-        employees: true,
-      },
-    });
+    const approved = await transitionPending(tx.dayOff, dayOffRequest.id, REQUEST_STATUS.APPROVED);
 
     if (approvalInfo.shouldDecrementRemainingDayOffs) {
       const employeeUpdate = await tx.employees.updateMany({
@@ -753,17 +750,7 @@ const approveDayOff = async ({ req, dayOffRequest, employee }) => {
 
 const rejectDayOff = async ({ req, dayOffRequest, employee }) => {
   return prisma.$transaction(async (tx) => {
-    const rejected = await tx.dayOff.update({
-      where: {
-        id: dayOffRequest.id,
-      },
-      data: {
-        status: REQUEST_STATUS.REJECTED,
-      },
-      include: {
-        employees: true,
-      },
-    });
+    const rejected = await transitionPending(tx.dayOff, dayOffRequest.id, REQUEST_STATUS.REJECTED);
 
     await createAudit(
       tx,
@@ -799,12 +786,7 @@ const handleSalaryRequestReview = async ({ req, res, status }) => {
   const employee = salaryRequest.employees;
   assertReviewableEmployee(employee);
 
-  const approvalInfo =
-    status === REQUEST_STATUS.APPROVED
-      ? await getAdvanceSalaryApprovalInfo(salaryRequest, employee)
-      : null;
-
-  const updatedRequest = await updateAdvanceSalaryStatus({
+  const { updatedRequest, approvalInfo } = await updateAdvanceSalaryStatus({
     req,
     salaryRequest,
     employee,
@@ -828,7 +810,7 @@ const handleSalaryRequestReview = async ({ req, res, status }) => {
 
   if (approvalInfo) {
     response.remainingAdvanceSalary =
-      approvalInfo.remainingAdvanceSalary - approvalInfo.requestAmount;
+      Math.round((approvalInfo.remainingAdvanceSalary - approvalInfo.requestAmount) * 100) / 100;
   }
 
   return res.json(response);
@@ -1300,9 +1282,7 @@ exports.getEmployeesDashboard = controller(
         position: validPosition,
 
         baseSalary: employee.baseSalary || 0,
-        remainingDayOffs: validPosition
-          ? Number(employee.remainingDayOffs || 0)
-          : 0,
+        remainingDayOffs: Number(employee.remainingDayOffs ?? 0),
 
         timetracking: employee.timetracking || [],
         overtimeTrackings: employee.overtimeTrackings || [],

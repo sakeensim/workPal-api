@@ -1,16 +1,8 @@
 const prisma = require("../configs/prisma")
 const { createNotification } = require("../services/notification-service")
 
-const BANGKOK_TIMEZONE = 'Asia/Bangkok'
-
-const getBangkokDateString = (date = new Date()) => {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: BANGKOK_TIMEZONE,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(date)
-}
+const { getBangkokDateString, getBangkokMonthRange } = require('../utils/bangkok')
+const { withEmployeeLock } = require('../services/employee-request')
 
 const getBangkokDayRange = (date = new Date()) => {
   const bangkokDate = getBangkokDateString(date)
@@ -18,24 +10,6 @@ const getBangkokDayRange = (date = new Date()) => {
   return {
     start: new Date(`${bangkokDate}T00:00:00.000+07:00`),
     end: new Date(`${bangkokDate}T23:59:59.999+07:00`),
-  }
-}
-
-const getBangkokMonthRange = (date = new Date()) => {
-  const bangkokDate = getBangkokDateString(date)
-  const [year, month] = bangkokDate.split('-').map(Number)
-  const lastDay = new Date(year, month, 0).getDate()
-
-  return {
-    start: new Date(
-      `${year}-${String(month).padStart(2, '0')}-01T00:00:00.000+07:00`
-    ),
-    end: new Date(
-      `${year}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(
-        2,
-        '0'
-      )}T23:59:59.999+07:00`
-    ),
   }
 }
 
@@ -923,40 +897,43 @@ exports.checkOut = async (req, res, next) => {
   }
 }
 
-const countEmployeeDayOffs = ({ employeesId, start, end, statuses }) => {
-  const statusWhere = Array.isArray(statuses)
-    ? {
-        in: statuses,
-      }
-    : statuses
-
-  return prisma.dayOff.count({
-    where: {
-      employeesId,
-      date: {
-        gte: start,
-        lte: end,
-      },
-      status: statusWhere,
-      employees: {
-        is: {
-          ...getActiveEmployeeWhere(),
-          branch: {
-            is: getActiveBranchWhere(),
-          },
-        },
-      },
-    },
-  })
-}
-
-const getDayOffRequestQuotaInfo = async ({ employee, requestDate }) => {
+const getDayOffRequestQuotaInfo = async ({ tx, employee, requestDate, now }) => {
   const employeesId = Number(employee.id)
   const remainingDayOffs = Number(employee.remainingDayOffs || 0)
   const maxDayOffPerMonth = Number(employee.position?.maxDayOffPerMonth || 0)
-  const isCurrentMonth = isSameBangkokMonth(new Date(), requestDate)
-  const { start: requestMonthStart, end: requestMonthEnd } =
-    getBangkokMonthRange(requestDate)
+  const isCurrentMonth = isSameBangkokMonth(now, requestDate)
+  const { start, end } = getBangkokMonthRange(requestDate)
+
+  // Approved leave has already been deducted. Only pending requests
+  // reserve part of the employee's live balance this month.
+  if (isCurrentMonth) {
+    const counts = await tx.dayOff.groupBy({
+      by: ['status'],
+      where: {
+        employeesId,
+        date: { gte: start, lte: end },
+        status: { in: ['PENDING', 'APPROVED'] },
+      },
+      _count: { _all: true },
+    })
+    const pending = counts.find(row => row.status === 'PENDING')?._count._all || 0
+    const available = Math.max(0, remainingDayOffs - pending)
+    return {
+      canRequest: available > 0,
+      message: available > 0 ? null : pending
+        ? 'วันลาคงเหลือไม่พอเมื่อรวมคำขอเดือนนี้ที่รออนุมัติ'
+        : 'วันลาคงเหลือไม่พอ',
+      isCurrentMonth,
+      approveBy: available > 0 ? 'CURRENT_MONTH_REMAINING' : null,
+      remainingDayOffs,
+      maxDayOffPerMonth,
+      requestMonthPendingAndApproved: counts.reduce((n, row) => n + row._count._all, 0),
+      pendingCurrentMonth: pending,
+      pendingRequestMonth: pending,
+      pendingReserveTotal: pending,
+      requestMonthQuotaRemainingAfterRequest: Math.max(0, available - 1),
+    }
+  }
 
   if (maxDayOffPerMonth <= 0) {
     return {
@@ -973,59 +950,13 @@ const getDayOffRequestQuotaInfo = async ({ employee, requestDate }) => {
     }
   }
 
-  const requestMonthPendingAndApproved = await countEmployeeDayOffs({
-    employeesId,
-    start: requestMonthStart,
-    end: requestMonthEnd,
-    statuses: ['PENDING', 'APPROVED'],
+  const requestMonthPendingAndApproved = await tx.dayOff.count({
+    where: {
+      employeesId,
+      date: { gte: start, lte: end },
+      status: { in: ['PENDING', 'APPROVED'] },
+    },
   })
-
-  if (isCurrentMonth) {
-    if (remainingDayOffs <= 0) {
-      return {
-        canRequest: false,
-        message: 'วันลาคงเหลือไม่พอ',
-        isCurrentMonth: true,
-        approveBy: null,
-        remainingDayOffs,
-        maxDayOffPerMonth,
-        requestMonthPendingAndApproved,
-        pendingCurrentMonth: 0,
-        pendingRequestMonth: 0,
-        pendingReserveTotal: 0,
-      }
-    }
-
-    if (requestMonthPendingAndApproved >= maxDayOffPerMonth) {
-      return {
-        canRequest: false,
-        message: `เดือนนี้ขอลาครบโควต้าแล้ว ลาได้ไม่เกิน ${maxDayOffPerMonth} วัน`,
-        isCurrentMonth: true,
-        approveBy: null,
-        remainingDayOffs,
-        maxDayOffPerMonth,
-        requestMonthPendingAndApproved,
-        pendingCurrentMonth: 0,
-        pendingRequestMonth: 0,
-        pendingReserveTotal: 0,
-      }
-    }
-
-    return {
-      canRequest: true,
-      message: null,
-      isCurrentMonth: true,
-      approveBy: 'CURRENT_MONTH_NORMAL_QUOTA',
-      remainingDayOffs,
-      maxDayOffPerMonth,
-      requestMonthPendingAndApproved,
-      pendingCurrentMonth: 0,
-      pendingRequestMonth: 0,
-      pendingReserveTotal: 0,
-      requestMonthQuotaRemainingAfterRequest:
-        maxDayOffPerMonth - requestMonthPendingAndApproved - 1,
-    }
-  }
 
   if (requestMonthPendingAndApproved < maxDayOffPerMonth) {
     return {
@@ -1044,23 +975,12 @@ const getDayOffRequestQuotaInfo = async ({ employee, requestDate }) => {
     }
   }
 
-  const { start: currentMonthStart, end: currentMonthEnd } =
-    getBangkokMonthRange(new Date())
-
-  const [pendingCurrentMonth, pendingRequestMonth] = await Promise.all([
-    countEmployeeDayOffs({
-      employeesId,
-      start: currentMonthStart,
-      end: currentMonthEnd,
-      statuses: 'PENDING',
-    }),
-    countEmployeeDayOffs({
-      employeesId,
-      start: requestMonthStart,
-      end: requestMonthEnd,
-      statuses: 'PENDING',
-    }),
-  ])
+  const current = getBangkokMonthRange(now)
+  const countPending = (from, to) => tx.dayOff.count({
+    where: { employeesId, date: { gte: from, lte: to }, status: 'PENDING' },
+  })
+  const pendingCurrentMonth = await countPending(current.start, current.end)
+  const pendingRequestMonth = await countPending(start, end)
 
   const pendingReserveTotal = pendingCurrentMonth + pendingRequestMonth
 
@@ -1117,7 +1037,8 @@ exports.dayOff = async (req, res, next) => {
       })
     }
 
-    const { start: todayStart } = getBangkokDayRange()
+    const now = new Date()
+    const { start: todayStart } = getBangkokDayRange(now)
     const { start: requestDayStart, end: requestDayEnd } =
       getBangkokDayRange(requestDate)
 
@@ -1128,108 +1049,100 @@ exports.dayOff = async (req, res, next) => {
       })
     }
 
-    const employee = await prisma.employees.findFirst({
-      where: {
-        id: employeesId,
-        ...getActiveEmployeeWhere(),
-        branch: {
-          is: getActiveBranchWhere(),
-        },
-      },
-      include: {
-        branch: true,
-        position: {
-          include: {
-            branch: true,
+    const result = await withEmployeeLock(employeesId, async (tx) => {
+      const employee = await tx.employees.findFirst({
+        where: {
+          id: employeesId,
+          ...getActiveEmployeeWhere(),
+          branch: {
+            is: getActiveBranchWhere(),
           },
         },
-      },
-    })
-
-    const employeeError = validateEmployeeOrganization(employee)
-
-    if (employeeError) {
-      return res.status(employee ? 400 : 404).json({
-        success: false,
-        message: employeeError,
+        include: { branch: true, position: true },
       })
-    }
 
-    const holiday = await prisma.storeHoliday.findFirst({
-      where: {
-        ...getActiveStoreHolidayWhere(),
-        branchId: employee.branchId,
-        date: {
-          gte: requestDayStart,
-          lte: requestDayEnd,
-        },
-        branch: {
-          is: getActiveBranchWhere(),
-        },
-      },
-    })
+      const employeeError = validateEmployeeOrganization(employee)
 
-    if (holiday) {
-      return res.status(400).json({
-        success: false,
-        message: 'วันที่เลือกเป็นวันหยุดของสาขานี้ ไม่จำเป็นต้องขอลา',
+      if (employeeError) {
+        return { status: employee ? 400 : 404, message: employeeError }
+      }
+
+      const holiday = await tx.storeHoliday.findFirst({
+        where: {
+          ...getActiveStoreHolidayWhere(),
+          branchId: employee.branchId,
+          date: {
+            gte: requestDayStart,
+            lte: requestDayEnd,
+          },
+          branch: {
+            is: getActiveBranchWhere(),
+          },
+        },
       })
-    }
 
-    const existingRequest = await prisma.dayOff.findFirst({
-      where: {
-        employeesId,
-        date: {
-          gte: requestDayStart,
-          lte: requestDayEnd,
-        },
-        status: {
-          in: ['PENDING', 'APPROVED'],
-        },
-        employees: {
-          is: {
-            ...getActiveEmployeeWhere(),
-            branch: {
-              is: getActiveBranchWhere(),
+      if (holiday) {
+        return { status: 400, message: 'วันที่เลือกเป็นวันหยุดของสาขานี้ ไม่จำเป็นต้องขอลา' }
+      }
+
+      const existingRequest = await tx.dayOff.findFirst({
+        where: {
+          employeesId,
+          date: {
+            gte: requestDayStart,
+            lte: requestDayEnd,
+          },
+          status: {
+            in: ['PENDING', 'APPROVED'],
+          },
+          employees: {
+            is: {
+              ...getActiveEmployeeWhere(),
+              branch: {
+                is: getActiveBranchWhere(),
+              },
             },
           },
         },
-      },
+      })
+
+      if (existingRequest) {
+        return { status: 400, message: 'คุณมีคำขอลาในวันนี้อยู่แล้ว' }
+      }
+
+      const quotaInfo = await getDayOffRequestQuotaInfo({
+        tx,
+        now,
+        employee,
+        requestDate,
+      })
+
+      if (!quotaInfo.canRequest) {
+        return { status: 400, message: quotaInfo.message, quotaInfo }
+      }
+
+      const dayOff = await tx.dayOff.create({
+        data: {
+          date: requestDayStart,
+          reason: reason || null,
+          status: 'PENDING',
+          employeesId,
+        },
+      })
+
+      return { employee, quotaInfo, dayOff }
     })
 
-    if (existingRequest) {
-      return res.status(400).json({
-        success: false,
-        message: 'คุณมีคำขอลาในวันนี้อยู่แล้ว',
-      })
+    if (result.status) {
+      const { status, ...error } = result
+      return res.status(status).json({ success: false, ...error })
     }
 
-    const quotaInfo = await getDayOffRequestQuotaInfo({
-      employee,
-      requestDate,
-    })
-
-    if (!quotaInfo.canRequest) {
-      return res.status(400).json({
-        success: false,
-        message: quotaInfo.message,
-        quotaInfo,
-      })
-    }
-
-    const dayOff = await prisma.dayOff.create({
-      data: {
-        date: requestDayStart,
-        reason: reason || null,
-        status: 'PENDING',
-        employeesId,
-      },
-    })
-
+    const { employee, quotaInfo, dayOff } = result
     await safeCreateNotification({
       type: 'REQUEST_CREATED',
       title: 'มีคำขอลาใหม่',
-      message: `${getEmployeeFullName(employee)} ส่งคำขอลา`,
+      message: `${getEmployeeFullName(employee)} ส่งคำขอลาวันที่ ${getBangkokDateString(requestDate).split('-').reverse().join('/')}`,
       link: '/admin',
       entity: 'DayOff',
       entityId: dayOff.id,
@@ -1247,11 +1160,9 @@ exports.dayOff = async (req, res, next) => {
         ...quotaInfo,
         requestMonthPendingAndApprovedAfterRequest:
           quotaInfo.requestMonthPendingAndApproved + 1,
-        pendingRequestMonthAfterRequest: quotaInfo.isCurrentMonth
-          ? quotaInfo.pendingRequestMonth
-          : quotaInfo.pendingRequestMonth + 1,
+        pendingRequestMonthAfterRequest: quotaInfo.pendingRequestMonth + 1,
         pendingReserveTotalAfterRequest:
-          quotaInfo.approveBy === 'REMAINING_DAY_OFF_FALLBACK'
+          quotaInfo.isCurrentMonth || quotaInfo.approveBy === 'REMAINING_DAY_OFF_FALLBACK'
             ? quotaInfo.pendingReserveTotal + 1
             : quotaInfo.pendingReserveTotal,
       },
@@ -1347,9 +1258,10 @@ exports.deleteDayOff = async (req, res, next) => {
       return parsed.toISOString()
     }
 
-    const result = await prisma.$transaction(async (tx) => {
+    const result = await withEmployeeLock(userId, async (tx) => {
       const oldStatus = dayOffRequest.status
-      const remainingBefore = Number(employee.remainingDayOffs || 0)
+      const current = await tx.employees.findUniqueOrThrow({ where: { id: userId } })
+      const remainingBefore = Number(current.remainingDayOffs || 0)
 
       let refundedDayOff = false
       let refundReason = 'NO_REFUND'
@@ -1407,14 +1319,18 @@ exports.deleteDayOff = async (req, res, next) => {
         refundReason = 'PENDING_REQUEST_NO_REFUND'
       }
 
-      const canceledDayOff = await tx.dayOff.update({
+      const transition = await tx.dayOff.updateMany({
         where: {
           id: requestId,
+          status: oldStatus,
         },
         data: {
           status: 'CANCELED',
         },
       })
+
+      if (transition.count !== 1) return null
+      const canceledDayOff = await tx.dayOff.findUniqueOrThrow({ where: { id: requestId } })
 
       if (refundedDayOff) {
         const updatedEmployee = await tx.employees.update({
@@ -1484,6 +1400,9 @@ exports.deleteDayOff = async (req, res, next) => {
       }
     })
 
+    if (!result) {
+      return res.status(409).json({ message: 'สถานะคำขอลาเปลี่ยนแล้ว กรุณาโหลดข้อมูลใหม่' })
+    }
     res.status(200).json({
       success: true,
       message: 'Day off request canceled successfully',
@@ -1497,6 +1416,9 @@ exports.deleteDayOff = async (req, res, next) => {
       },
     })
   } catch (error) {
+    if (error.code === 'P2025') {
+      return res.status(409).json({ message: 'สถานะคำขอลาเปลี่ยนแล้ว กรุณาโหลดข้อมูลใหม่' })
+    }
     next(error)
   }
 }

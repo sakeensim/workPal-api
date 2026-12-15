@@ -20,7 +20,6 @@ exports.authenticate = (req, res, next) => {
     }
 
     jwt.verify(token, process.env.SECRET, (err, decode) => {
-      console.log(decode)
 
       if (err) {
         return next(createError(401, 'Unauthorized'))

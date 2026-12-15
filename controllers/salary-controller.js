@@ -42,20 +42,7 @@ const validateEmployeeOrganization = (employee) => {
   return null
 }
 
-const getMonthRange = (date) => {
-  const requestDate = new Date(date)
-
-  const year = requestDate.getFullYear()
-  const month = requestDate.getMonth()
-
-  const monthStart = new Date(year, month, 1)
-  const monthEnd = new Date(year, month + 1, 0, 23, 59, 59, 999)
-
-  return {
-    monthStart,
-    monthEnd,
-  }
-}
+const { withEmployeeLock, getUsedAdvance } = require('../services/employee-request')
 
 const getEmployeeFullName = (employee) => {
   return [employee?.firstname, employee?.lastname].filter(Boolean).join(' ')
@@ -84,37 +71,12 @@ exports.salaryAdvance = async (req, res, next) => {
   try {
     const { date, amount } = req.body
 
-    if (!date || !amount || isNaN(amount) || Number(amount) <= 0) {
-      return res.status(400).json({
-        message: 'Invalid salary advance request',
-      })
-    }
-
-    const employee = await prisma.employees.findFirst({
-      where: {
-        id: Number(req.user.id),
-        ...getActiveEmployeeWhere(),
-      },
-      include: {
-        branch: true,
-        position: {
-          include: {
-            branch: true,
-          },
-        },
-      },
-    })
-
-    const employeeError = validateEmployeeOrganization(employee)
-
-    if (employeeError) {
-      return res.status(employee ? 400 : 404).json({
-        message: employeeError,
-      })
+    if (!date || !['number', 'string'].includes(typeof amount) ||
+        !/^\d+(?:\.\d{1,2})?$/.test(String(amount).trim()) || Number(amount) <= 0) {
+      return res.status(400).json({ message: 'กรุณากรอกจำนวนเงินให้ถูกต้อง' })
     }
 
     const requestAmount = Number(amount)
-
     if (requestAmount > ADVANCE_PER_REQUEST) {
       return res.status(400).json({
         message: `เบิกได้ไม่เกิน ${ADVANCE_PER_REQUEST} บาทต่อครั้ง`,
@@ -122,65 +84,49 @@ exports.salaryAdvance = async (req, res, next) => {
     }
 
     const requestDate = new Date(date)
-
     if (Number.isNaN(requestDate.getTime())) {
-      return res.status(400).json({
-        message: 'Invalid request date',
-      })
+      return res.status(400).json({ message: 'Invalid request date' })
     }
 
-    const { monthStart, monthEnd } = getMonthRange(requestDate)
+    const employeesId = Number(req.user.id)
+    const result = await withEmployeeLock(employeesId, async (tx) => {
+      const employee = await tx.employees.findFirst({
+        where: { id: employeesId, ...getActiveEmployeeWhere() },
+        include: { branch: true, position: true },
+      })
+      const employeeError = validateEmployeeOrganization(employee)
+      if (employeeError) {
+        return { status: employee ? 400 : 404, message: employeeError }
+      }
 
-    const approvedAndPendingThisMonth = await prisma.advanceSalary.aggregate({
-      where: {
-        employeesId: employee.id,
-        status: {
-          in: ['PENDING', 'APPROVED'],
-        },
-        requestDate: {
-          gte: monthStart,
-          lte: monthEnd,
-        },
-        employees: {
-          is: getActiveEmployeeWhere(),
-        },
-      },
-      _sum: {
-        amount: true,
-      },
+      const monthlyAdvanceLimit = Number(employee.baseSalary || 0)
+      if (monthlyAdvanceLimit <= 0) {
+        return { status: 400, message: 'ยังไม่ได้กำหนดเงินเดือนพื้นฐาน' }
+      }
+
+      const used = await getUsedAdvance(tx, employeesId, requestDate)
+      const availableSatang = monthlyAdvanceLimit * 100 - Math.round(used * 100)
+      const requestedSatang = Math.round(requestAmount * 100)
+      if (availableSatang <= 0) {
+        return { status: 400, message: `เดือนนี้มีคำขอเบิกล่วงหน้าครบ ${monthlyAdvanceLimit} บาทแล้ว` }
+      }
+      if (requestedSatang > availableSatang) {
+        return { status: 400, message: `เบิกได้อีกไม่เกิน ${availableSatang / 100} บาท` }
+      }
+
+      const salaryTaked = await tx.advanceSalary.create({
+        data: { requestDate, amount: requestAmount, employeesId },
+      })
+      return {
+        employee,
+        salaryTaked,
+        monthlyAdvanceLimit,
+        remainingAdvanceSalary: (availableSatang - requestedSatang) / 100,
+      }
     })
 
-    const usedAdvance = Number(approvedAndPendingThisMonth._sum.amount || 0)
-    const baseSalary = Number(employee.baseSalary || 0)
-
-    if (baseSalary <= 0) {
-      return res.status(400).json({
-        message: 'ยังไม่ได้กำหนดเงินเดือนพื้นฐาน',
-      })
-    }
-
-    const monthlyAdvanceLimit = baseSalary
-    const remainingAdvanceSalary = monthlyAdvanceLimit - usedAdvance
-
-    if (remainingAdvanceSalary <= 0) {
-      return res.status(400).json({
-        message: `เดือนนี้มีคำขอเบิกล่วงหน้าครบ ${monthlyAdvanceLimit} บาทแล้ว`,
-      })
-    }
-
-    if (requestAmount > remainingAdvanceSalary) {
-      return res.status(400).json({
-        message: `เบิกได้อีกไม่เกิน ${remainingAdvanceSalary} บาท`,
-      })
-    }
-
-    const salaryTaked = await prisma.advanceSalary.create({
-      data: {
-        requestDate,
-        amount: requestAmount,
-        employeesId: employee.id,
-      },
-    })
+    if (result.status) return res.status(result.status).json({ message: result.message })
+    const { employee, salaryTaked, monthlyAdvanceLimit, remainingAdvanceSalary } = result
 
     await safeCreateNotification({
       type: 'REQUEST_CREATED',
@@ -197,7 +143,7 @@ exports.salaryAdvance = async (req, res, next) => {
       message: 'Salary Advance request was sent to admin',
       data: salaryTaked,
       monthlyAdvanceLimit,
-      remainingAdvanceSalary: remainingAdvanceSalary - requestAmount,
+      remainingAdvanceSalary,
     })
   } catch (error) {
     console.error('Error in salaryAdvance:', error)

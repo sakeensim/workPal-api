@@ -16,6 +16,8 @@ router.patch('/user/upload-img', authenticate, userController.uploadImg)
 router.patch('/user/update-profile/:id', authenticate, userController.updateProfile)
 router.get('/user/myProfile', authenticate, userController.myProfile)
 
+router.get('/user/request-summary', authenticate, userController.getRequestSummary)
+
 // User's approved requests
 router.get('/user/approved-requests', authenticate, userController.getUserApprovedRequests)
 
@@ -25,6 +27,8 @@ router.get(
   authenticate,
   notificationController.getMyNotifications
 )
+
+router.patch('/user/notifications/read', authenticate, notificationController.markNotificationsAsRead)
 
 router.patch(
   '/user/notifications/read-all',
